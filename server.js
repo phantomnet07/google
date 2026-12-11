@@ -4,82 +4,114 @@ const fs = require('fs');
 
 const app = express();
 const PORT = process.env.PORT || 10000;
-const DATA_FILE = path.join(__dirname, 'data.json');
+const DATA_FILE = path.join(__dirname, 'workspace-data.json');
 
-app.use(express.json());
+app.use(express.json({ limit: '1mb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 
-function readStore() {
+const defaultState = {
+  savedUrls: [],
+  accounts: [], // { site, username, note, updatedAt }
+  notes: '',
+  history: [],
+  updatedAt: new Date().toISOString()
+};
+
+function readState() {
   if (!fs.existsSync(DATA_FILE)) {
-    return { savedUrls: [], notes: '' };
+    return { ...defaultState };
   }
   try {
-    return JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
+    return { ...defaultState, ...JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')) };
   } catch {
-    return { savedUrls: [], notes: '' };
+    return { ...defaultState };
   }
 }
 
-function writeStore(data) {
-  fs.writeFileSync(DATA_FILE, JSON.stringify(data, null, 2));
+function writeState(next) {
+  const payload = {
+    savedUrls: Array.isArray(next.savedUrls) ? next.savedUrls : [],
+    accounts: Array.isArray(next.accounts) ? next.accounts : [],
+    notes: typeof next.notes === 'string' ? next.notes : '',
+    history: Array.isArray(next.history) ? next.history.slice(0, 100) : [],
+    updatedAt: new Date().toISOString()
+  };
+  fs.writeFileSync(DATA_FILE, JSON.stringify(payload, null, 2));
+  return payload;
 }
 
-// Health & API status
 app.get('/api/status', (req, res) => {
   res.json({
     status: 'ok',
-    mode: 'local-html-frontend + render-api-backend',
+    searchEngine: process.env.GOOGLE_CSE_KEY && process.env.GOOGLE_CSE_CX ? 'google-cse' : 'web-fallback',
     uptimeSeconds: Math.floor(process.uptime())
   });
 });
 
-// Fetch page title & text preview via backend (helps bypass browser CORS limits)
-app.post('/api/fetch', async (req, res) => {
-  const { url } = req.body || {};
-  if (!url || !/^https?:\/\//i.test(url)) {
-    return res.status(400).json({ error: 'Provide a valid http or https URL.' });
+// Search endpoint: uses Google Custom Search JSON API if configured, otherwise fallback
+app.get('/api/search', async (req, res) => {
+  const q = String(req.query.q || '').trim();
+  if (!q) {
+    return res.status(400).json({ error: 'Missing query parameter q' });
   }
 
   try {
-    const response = await fetch(url, {
-      headers: { 'User-Agent': 'Mozilla/5.0 RenderBrowserClient/1.0' },
+    if (process.env.GOOGLE_CSE_KEY && process.env.GOOGLE_CSE_CX) {
+      const apiUrl = new URL('https://www.googleapis.com/customsearch/v1');
+      apiUrl.searchParams.set('key', process.env.GOOGLE_CSE_KEY);
+      apiUrl.searchParams.set('cx', process.env.GOOGLE_CSE_CX);
+      apiUrl.searchParams.set('q', q);
+
+      const r = await fetch(apiUrl.toString(), { signal: AbortSignal.timeout(8000) });
+      const data = await r.json();
+      const results = (data.items || []).map((item) => ({
+        title: item.title,
+        link: item.link,
+        snippet: item.snippet || ''
+      }));
+      return res.json({ query: q, results });
+    }
+
+    const ddgUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(q)}`;
+    const r = await fetch(ddgUrl, {
+      headers: { 'User-Agent': 'Mozilla/5.0 RenderWorkspace/1.1' },
       signal: AbortSignal.timeout(8000)
     });
-    const html = await response.text();
-    const titleMatch = html.match(/<title[^>]*>([^<]*)<\/title>/i);
-    const title = titleMatch ? titleMatch[1].trim() : url;
-
-    res.json({
-      url,
-      status: response.status,
-      title,
-      previewText: html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 600)
-    });
+    const html = await r.text();
+    const matches = [...html.matchAll(/<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi)];
+    const results = matches.slice(0, 8).map((m) => ({
+      link: m[1].replace(/&amp;/g, '&'),
+      title: m[2].replace(/<[^>]+>/g, '').trim(),
+      snippet: ''
+    }));
+    res.json({ query: q, results });
   } catch (err) {
-    res.status(502).json({ error: err.message || 'Failed to fetch URL' });
+    res.status(502).json({ error: err.message || 'Search failed' });
   }
 });
 
-// Backend JSON storage endpoints
-app.get('/api/items', (req, res) => {
-  res.json(readStore());
+// Get synced workspace data
+app.get('/api/sync', (req, res) => {
+  res.json(readState());
 });
 
-app.post('/api/items', (req, res) => {
-  const current = readStore();
-  const next = {
-    savedUrls: Array.isArray(req.body?.savedUrls) ? req.body.savedUrls : current.savedUrls,
-    notes: typeof req.body?.notes === 'string' ? req.body.notes : current.notes
-  };
-  writeStore(next);
-  res.json(next);
+// Auto-sync / merge workspace data on server
+app.post('/api/sync', (req, res) => {
+  const current = readState();
+  const incoming = req.body || {};
+  const merged = writeState({
+    savedUrls: Array.isArray(incoming.savedUrls) ? incoming.savedUrls : current.savedUrls,
+    accounts: Array.isArray(incoming.accounts) ? incoming.accounts : current.accounts,
+    notes: typeof incoming.notes === 'string' ? incoming.notes : current.notes,
+    history: Array.isArray(incoming.history) ? incoming.history : current.history
+  });
+  res.json(merged);
 });
 
-// Fallback to HTML frontend
 app.get('*', (req, res) => {
   res.sendFile(path.join(__dirname, 'public', 'index.html'));
 });
 
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`Server listening on port ${PORT}`);
+  console.log(`Workspace server listening on port ${PORT}`);
 });
